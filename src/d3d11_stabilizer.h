@@ -44,9 +44,13 @@ struct alignas(16) ShaderParamsCB {
 
 	// x = eye_mode (0 = RightDom+Left, 1 = LeftDom+Right, 2 = RightOnly, 3 = LeftOnly)
 	// y = border_mode (0 = Clamp, 1 = Soft Vignette, 2 = Black)
-	// z = seam_position (default 0.025)
+	// z = reserved
 	// w = reserved
 	int32_t mode_flags[4];
+
+	// x = overlay_pct (secondary eye coverage 0.05..0.85, default 0.40)
+	// y, z, w = reserved
+	float seam_params[4];
 };
 
 static const char *kStabilizerHLSL = R"HLSL(
@@ -60,6 +64,7 @@ cbuffer StabilizerCB : register(b0)
     float4 stitch_params; // x: offset_x, y: offset_y, z: feather, w: zoom_margin
     float4 view_params;   // x: eye_aspect, y: out_aspect, z: vert_offset, w: horiz_offset
     int4   mode_flags;    // x: eye_mode, y: border_mode, z: unused, w: unused
+    float4 seam_params;   // x: overlay_pct, y/z/w: reserved
 };
 
 Texture2D tex_left  : register(t0);
@@ -114,6 +119,7 @@ float4 PSMain(VSOut pin) : SV_Target
     float stitch_dy   = stitch_params.y;
     float feather     = max(stitch_params.z, 0.005);
     float zoom_margin = stitch_params.w;
+    float overlay_pct = (seam_params.x > 0.001) ? clamp(seam_params.x, 0.05, 0.85) : 0.40;
 
     float eye_aspect  = max(view_params.x, 0.1);
     float out_aspect  = max(view_params.y, 0.1);
@@ -186,47 +192,54 @@ float4 PSMain(VSOut pin) : SV_Target
     }
     else if (eye_mode == 0)
     {
-        // Mode 0: Right Eye Dominant + Left Eye peripheral stitch on the left (SteamVR style)
+        // Mode 0: Right Eye Dominant (full base) + Left Eye overlaid on top from the left
         float2 uv_r = float2(u_dom, v_dom);
         float2 uv_l = float2(u_dom + stitch_dx, v_dom + stitch_dy);
 
-        // Smooth blend seam near the left edge of the Right Eye [seam_start .. seam_end]
-        float seam_start = 0.02;
-        float seam_end   = seam_start + feather;
-        float w_right    = smoothstep(seam_start, seam_end, uv_r.x);
+        // Keep Left Eye at 100% wherever Right Eye has not started yet (uv_r.x < 0.01)
+        float min_valid_l  = stitch_dx + 0.01;
+        float fade_start_l = max(overlay_pct - feather, min_valid_l);
+        float fade_end_l   = fade_start_l + feather;
 
-        // If Left Eye runs out of valid right-side pixels, use Right Eye
+        float w_left = 1.0 - smoothstep(fade_start_l, fade_end_l, uv_l.x);
+
+        // If Left Eye runs out of valid right-side pixels, fall back to Right Eye
         if (uv_l.x > 0.985)
-            w_right = max(w_right, smoothstep(0.985, 0.998, uv_l.x));
+            w_left = min(w_left, 1.0 - smoothstep(0.985, 0.998, uv_l.x));
 
         float4 col_r = tex_right.Sample(samp_linear, saturate(uv_r));
         float4 col_l = tex_left.Sample(samp_linear, saturate(uv_l));
-
-        float2 combined_uv = float2((u_dom - u_min) / max(u_max - u_min, 1e-4), v_dom);
-        float w_b = ComputeBorderWeight(combined_uv, border_mode);
-
-        final_color = lerp(col_l, col_r, w_right) * w_b;
-    }
-    else
-    {
-        // Mode 1: Left Eye Dominant + Right Eye peripheral stitch on the right
-        float2 uv_l = float2(u_dom, v_dom);
-        float2 uv_r = float2(u_dom - stitch_dx, v_dom - stitch_dy);
-
-        float seam_end   = 0.98;
-        float seam_start = seam_end - feather;
-        float w_left     = 1.0 - smoothstep(seam_start, seam_end, uv_l.x);
-
-        if (uv_r.x < 0.015)
-            w_left = max(w_left, 1.0 - smoothstep(0.002, 0.015, uv_r.x));
-
-        float4 col_l = tex_left.Sample(samp_linear, saturate(uv_l));
-        float4 col_r = tex_right.Sample(samp_linear, saturate(uv_r));
 
         float2 combined_uv = float2((u_dom - u_min) / max(u_max - u_min, 1e-4), v_dom);
         float w_b = ComputeBorderWeight(combined_uv, border_mode);
 
         final_color = lerp(col_r, col_l, w_left) * w_b;
+    }
+    else
+    {
+        // Mode 1: Left Eye Dominant (full base) + Right Eye overlaid on top from the right
+        float2 uv_l = float2(u_dom, v_dom);
+        float2 uv_r = float2(u_dom - stitch_dx, v_dom - stitch_dy);
+
+        // Keep Right Eye at 100% wherever Left Eye has already ended (uv_l.x > 0.99)
+        float max_valid_r  = 1.0 - stitch_dx - 0.01;
+        float overlay_edge = 1.0 - overlay_pct;
+        float fade_end_r   = min(overlay_edge + feather, max_valid_r);
+        float fade_start_r = fade_end_r - feather;
+
+        float w_right = smoothstep(fade_start_r, fade_end_r, uv_r.x);
+
+        // If Right Eye runs out of valid left-side pixels, fall back to Left Eye
+        if (uv_r.x < 0.015)
+            w_right = min(w_right, smoothstep(0.002, 0.015, uv_r.x));
+
+        float4 col_l = tex_left.Sample(samp_linear, saturate(uv_l));
+        float4 col_r = tex_right.Sample(samp_linear, saturate(uv_r));
+
+        float2 combined_uv = float2((u_dom - u_min) / max(u_max - u_min, 1e-4), v_dom);
+        float w_b = ComputeBorderWeight(combined_uv, border_mode);
+
+        final_color = lerp(col_l, col_r, w_right) * w_b;
     }
 
     final_color.a = 1.0;

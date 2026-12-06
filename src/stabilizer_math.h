@@ -85,6 +85,40 @@ struct Quat {
 
 	float dot(const Quat &o) const { return w * o.w + x * o.x + y * o.y + z * o.z; }
 
+	Quat conjugate() const { return Quat(w, -x, -y, -z); }
+
+	Quat operator*(const Quat &o) const {
+		return Quat(
+			w * o.w - x * o.x - y * o.y - z * o.z,
+			w * o.x + x * o.w + y * o.z - z * o.y,
+			w * o.y - x * o.z + y * o.w + z * o.x,
+			w * o.z + x * o.y - y * o.x + z * o.w
+		);
+	}
+
+	Vec3 to_rotvec() const {
+		float sign = (w < 0.0f) ? -1.0f : 1.0f;
+		float qw = w * sign;
+		float qx = x * sign;
+		float qy = y * sign;
+		float qz = z * sign;
+		float sin_half = std::sqrt(qx * qx + qy * qy + qz * qz);
+		if (sin_half < 1e-6f)
+			return Vec3(2.0f * qx, 2.0f * qy, 2.0f * qz);
+		float angle = 2.0f * std::atan2(sin_half, qw);
+		float scale = angle / sin_half;
+		return Vec3(qx * scale, qy * scale, qz * scale);
+	}
+
+	static Quat from_rotvec(const Vec3 &rv) {
+		float angle = rv.length();
+		if (angle < 1e-6f)
+			return Quat(1.0f, 0.5f * rv.x, 0.5f * rv.y, 0.5f * rv.z).normalized();
+		float half = 0.5f * angle;
+		float s = std::sin(half) / angle;
+		return Quat(std::cos(half), rv.x * s, rv.y * s, rv.z * s).normalized();
+	}
+
 	Quat normalized() const {
 		float n = std::sqrt(w * w + x * x + y * y + z * z);
 		if (n < 1e-7f)
@@ -193,19 +227,31 @@ struct Quat {
 class PoseStabilizer {
 public:
 	bool initialized = false;
+	Quat q_micro;
 	Quat q_smooth;
 	Quat q_horizon_smooth;
 
 	void reset() {
 		initialized = false;
+		q_micro = Quat();
 		q_smooth = Quat();
 		q_horizon_smooth = Quat();
+	}
+
+	static float micro_axis_alpha(float abs_err_rad, float thresh_rad, float dt) {
+		float u = abs_err_rad / std::max(thresh_rad, 1e-4f);
+		float t = std::clamp((u - 0.65f) / (2.2f - 0.65f), 0.0f, 1.0f);
+		float smooth = t * t * (3.0f - 2.0f * t);
+		float excess = std::max(0.0f, u - 2.0f);
+		float rate = 0.25f + 18.0f * smooth + 12.0f * excess * excess;
+		return 1.0f - std::exp(-dt * rate);
 	}
 
 	// Returns R_reproj = R_raw^T * R_virtual
 	// Maps a ray in stabilized virtual camera space into instantaneous HMD space.
 	Mat3 update(const vr::HmdMatrix34_t &pose_mat, float dt,
-		    float smoothing_pct, float roll_lock_pct, float max_angle_deg) {
+		    float smoothing_pct, float roll_lock_pct, float max_angle_deg,
+		    bool micro_shake_enabled = false, float micro_shake_thresh_deg = 1.0f) {
 		// Extract and orthonormalize 3x3 rotation from OpenVR 3x4 pose
 		Vec3 c0(pose_mat.m[0][0], pose_mat.m[1][0], pose_mat.m[2][0]);
 		Vec3 c1(pose_mat.m[0][1], pose_mat.m[1][1], pose_mat.m[2][1]);
@@ -225,24 +271,49 @@ public:
 		float max_rad = std::clamp(max_angle_deg, 0.5f, 35.0f) * (3.1415926535f / 180.0f);
 
 		if (!initialized) {
+			q_micro = q_raw;
 			q_smooth = q_raw;
 			q_horizon_smooth = q_raw;
 			initialized = true;
 			return Mat3::identity();
 		}
 
+		// 0. Micro-shake soft deadzone pre-filter (speech/jaw vibration & micro-tremor)
+		Quat q_target = q_raw;
+		if (!micro_shake_enabled) {
+			q_micro = q_raw;
+		} else {
+			float thresh_rad = std::clamp(micro_shake_thresh_deg, 0.1f, 5.0f) * (3.1415926535f / 180.0f);
+			Quat q_rel = (q_micro.conjugate() * q_raw).normalized();
+			Vec3 err = q_rel.to_rotvec(); // Local frame: x = Pitch, y = Yaw, z = Roll
+
+			float ax = micro_axis_alpha(std::fabs(err.x), thresh_rad * 1.20f, dt);
+			float ay = micro_axis_alpha(std::fabs(err.y), thresh_rad * 0.90f, dt);
+			float az = micro_axis_alpha(std::fabs(err.z), thresh_rad * 1.25f, dt);
+
+			Vec3 step(err.x * ax, err.y * ay, err.z * az);
+			q_micro = (q_micro * Quat::from_rotvec(step)).normalized();
+
+			float micro_err = Quat::angle_between(q_micro, q_raw);
+			if (micro_err > max_rad && micro_err > 1e-5f) {
+				float pull = (micro_err - max_rad) / micro_err;
+				q_micro = Quat::slerp(q_micro, q_raw, pull);
+			}
+			q_target = q_micro;
+		}
+
 		// 1. Pitch/Yaw/Roll velocity-adaptive SLERP filter
 		if (s <= 0.001f) {
-			q_smooth = q_raw;
+			q_smooth = q_target;
 		} else {
-			float err_rad = Quat::angle_between(q_smooth, q_raw);
+			float err_rad = Quat::angle_between(q_smooth, q_target);
 			// Base time constant: 0ms at 0%, ~130ms at 65%, ~320ms at 100%
 			float tau = 0.002f + 0.32f * (s * s);
 			float norm_err = err_rad / std::max(max_rad, 0.01f);
 			// Smoothly accelerate tracking when approaching max_angle_deg
 			float adaptive_rate = (1.0f / tau) * (1.0f + 10.0f * norm_err * norm_err * norm_err);
 			float alpha = 1.0f - std::exp(-dt * adaptive_rate);
-			q_smooth = Quat::slerp(q_smooth, q_raw, alpha);
+			q_smooth = Quat::slerp(q_smooth, q_target, alpha);
 		}
 
 		// 2. Apply extra Roll / Horizon stabilization around forward axis
@@ -251,7 +322,7 @@ public:
 			// Slow filter for horizon reference so intentional 45-deg head peeks still work smoothly
 			float roll_tau = 0.05f + 0.80f * (roll_s * roll_s);
 			float roll_alpha = 1.0f - std::exp(-dt / roll_tau);
-			q_horizon_smooth = Quat::slerp(q_horizon_smooth, q_raw, roll_alpha);
+			q_horizon_smooth = Quat::slerp(q_horizon_smooth, q_target, roll_alpha);
 
 			Vec3 z_back = r_virt.col(2).normalized(); // +Z is backward, -Z is forward
 			Vec3 f_fwd = z_back * -1.0f;

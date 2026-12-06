@@ -397,13 +397,16 @@ struct OpenVRApi {
 /* =========================================================================
  * OBS Source State
  * ========================================================================= */
-#define PROP_EYE_MODE        "eye_mode"
-#define PROP_SMOOTH_STRENGTH "smooth_strength"
-#define PROP_ROLL_LOCK       "roll_lock"
-#define PROP_MAX_ANGLE       "max_angle_deg"
+#define PROP_EYE_MODE              "eye_mode"
+#define PROP_SMOOTH_STRENGTH       "smooth_strength"
+#define PROP_ROLL_LOCK             "roll_lock"
+#define PROP_MICRO_SHAKE_ENABLED   "micro_shake_enabled"
+#define PROP_MICRO_SHAKE_THRESHOLD "micro_shake_threshold"
+#define PROP_MAX_ANGLE             "max_angle_deg"
 #define PROP_ZOOM_MARGIN     "zoom_margin"
 #define PROP_STITCH_OFFSET_X "stitch_offset_x"
 #define PROP_STITCH_OFFSET_Y "stitch_offset_y"
+#define PROP_STITCH_SEAM     "stitch_seam_pct"
 #define PROP_STITCH_FEATHER  "stitch_feather"
 #define PROP_VERT_OFFSET     "vert_offset"
 #define PROP_HORIZ_OFFSET    "horiz_offset"
@@ -429,10 +432,13 @@ struct VRStabilizerSource {
 	int eye_mode = 0;               // 0: RightDom+Left, 1: LeftDom+Right, 2: Right, 3: Left
 	float smooth_strength = 65.0f;  // 0..100%
 	float roll_lock = 75.0f;        // 0..100%
+	bool micro_shake_enabled = false;
+	float micro_shake_threshold = 1.0f; // 0.2..3.0 deg
 	float max_angle_deg = 8.5f;     // 1..25 deg
 	float zoom_margin = 6.0f;       // 0..30%
 	float stitch_offset_x = 18.0f;  // 0..35%
 	float stitch_offset_y = 0.0f;   // -10..10%
+	float stitch_seam_pct = 40.0f;  // 15..75%
 	float stitch_feather = 8.0f;    // 1..25%
 	float vert_offset = 0.0f;       // -25..25%
 	float horiz_offset = 0.0f;      // -20..20%
@@ -711,13 +717,16 @@ static void vr_stab_update(void *data, obs_data_t *settings)
 
 	std::lock_guard<std::recursive_mutex> lock(s->state_mutex);
 
-	s->eye_mode        = (int)obs_data_get_int(settings, PROP_EYE_MODE);
-	s->smooth_strength = (float)obs_data_get_double(settings, PROP_SMOOTH_STRENGTH);
-	s->roll_lock       = (float)obs_data_get_double(settings, PROP_ROLL_LOCK);
-	s->max_angle_deg   = (float)obs_data_get_double(settings, PROP_MAX_ANGLE);
+	s->eye_mode              = (int)obs_data_get_int(settings, PROP_EYE_MODE);
+	s->smooth_strength       = (float)obs_data_get_double(settings, PROP_SMOOTH_STRENGTH);
+	s->roll_lock             = (float)obs_data_get_double(settings, PROP_ROLL_LOCK);
+	s->micro_shake_enabled   = obs_data_get_bool(settings, PROP_MICRO_SHAKE_ENABLED);
+	s->micro_shake_threshold = (float)obs_data_get_double(settings, PROP_MICRO_SHAKE_THRESHOLD);
+	s->max_angle_deg         = (float)obs_data_get_double(settings, PROP_MAX_ANGLE);
 	s->zoom_margin     = (float)obs_data_get_double(settings, PROP_ZOOM_MARGIN);
 	s->stitch_offset_x = (float)obs_data_get_double(settings, PROP_STITCH_OFFSET_X);
 	s->stitch_offset_y = (float)obs_data_get_double(settings, PROP_STITCH_OFFSET_Y);
+	s->stitch_seam_pct = (float)obs_data_get_double(settings, PROP_STITCH_SEAM);
 	s->stitch_feather  = (float)obs_data_get_double(settings, PROP_STITCH_FEATHER);
 	s->vert_offset     = (float)obs_data_get_double(settings, PROP_VERT_OFFSET);
 	s->horiz_offset    = (float)obs_data_get_double(settings, PROP_HORIZ_OFFSET);
@@ -775,10 +784,13 @@ static void vr_stab_get_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, PROP_EYE_MODE, 0);              // Right Dominant + Left Stitch
 	obs_data_set_default_double(settings, PROP_SMOOTH_STRENGTH, 65.0); // 65% Pitch/Yaw smoothing
 	obs_data_set_default_double(settings, PROP_ROLL_LOCK, 75.0);       // 75% Roll horizon lock
+	obs_data_set_default_bool(settings, PROP_MICRO_SHAKE_ENABLED, false);
+	obs_data_set_default_double(settings, PROP_MICRO_SHAKE_THRESHOLD, 1.0);
 	obs_data_set_default_double(settings, PROP_MAX_ANGLE, 8.5);        // 8.5 deg max excursion
 	obs_data_set_default_double(settings, PROP_ZOOM_MARGIN, 6.0);      // 6% zoom margin
 	obs_data_set_default_double(settings, PROP_STITCH_OFFSET_X, 18.0); // 18% left eye extension
 	obs_data_set_default_double(settings, PROP_STITCH_OFFSET_Y, 0.0);  // 0% vertical align
+	obs_data_set_default_double(settings, PROP_STITCH_SEAM, 40.0);     // 40% secondary eye overlay
 	obs_data_set_default_double(settings, PROP_STITCH_FEATHER, 8.0);   // 8% soft seam feather
 	obs_data_set_default_double(settings, PROP_VERT_OFFSET, 0.0);      // 0% vertical center shift
 	obs_data_set_default_double(settings, PROP_HORIZ_OFFSET, 0.0);     // 0% horizontal center shift
@@ -801,9 +813,20 @@ static bool on_reconnect_clicked(obs_properties_t *props, obs_property_t *proper
 	return true;
 }
 
+static bool on_micro_shake_modified(obs_properties_t *props, obs_property_t *property, obs_data_t *settings)
+{
+	(void)property;
+	bool enabled = settings ? obs_data_get_bool(settings, PROP_MICRO_SHAKE_ENABLED) : false;
+	obs_property_t *p_thresh = obs_properties_get(props, PROP_MICRO_SHAKE_THRESHOLD);
+	if (p_thresh) {
+		obs_property_set_visible(p_thresh, enabled);
+	}
+	return true;
+}
+
 static obs_properties_t *vr_stab_get_properties(void *data)
 {
-	(void)data;
+	auto *s = reinterpret_cast<VRStabilizerSource *>(data);
 	obs_properties_t *props = obs_properties_create();
 
 	obs_property_t *p_eye = obs_properties_add_list(
@@ -822,6 +845,23 @@ static obs_properties_t *vr_stab_get_properties(void *data)
 		props, PROP_ROLL_LOCK, "Стабилизация крена / Горизонт (Roll Lock)", 0.0, 100.0, 1.0);
 	obs_property_float_set_suffix(p_roll, " %");
 
+	obs_property_t *p_micro_en = obs_properties_add_bool(
+		props, PROP_MICRO_SHAKE_ENABLED, "Micro-Shake Suppression");
+	obs_property_set_long_description(
+		p_micro_en,
+		"Suppresses small high-frequency headset vibrations (such as speaking/jaw movement or micro-tremors) "
+		"while preserving smooth tracking for intentional head turns.");
+	obs_property_set_modified_callback(p_micro_en, on_micro_shake_modified);
+
+	obs_property_t *p_micro_thresh = obs_properties_add_float_slider(
+		props, PROP_MICRO_SHAKE_THRESHOLD, "Micro-Shake Threshold", 0.2, 3.0, 0.1);
+	obs_property_float_set_suffix(p_micro_thresh, " °");
+	obs_property_set_long_description(
+		p_micro_thresh,
+		"Angular deadzone sensitivity in degrees. Higher values suppress stronger speech/vibration shake "
+		"before the camera follows.");
+	obs_property_set_visible(p_micro_thresh, s ? s->micro_shake_enabled : false);
+
 	obs_property_t *p_angle = obs_properties_add_float_slider(
 		props, PROP_MAX_ANGLE, "Макс. угол компенсации (Лимит при резких поворотах)", 1.0, 25.0, 0.5);
 	obs_property_float_set_suffix(p_angle, " °");
@@ -837,6 +877,14 @@ static obs_properties_t *vr_stab_get_properties(void *data)
 	obs_property_t *p_stitch_y = obs_properties_add_float_slider(
 		props, PROP_STITCH_OFFSET_Y, "Калибровка сшивки по вертикали", -10.0, 10.0, 0.2);
 	obs_property_float_set_suffix(p_stitch_y, " %");
+
+	obs_property_t *p_seam = obs_properties_add_float_slider(
+		props, PROP_STITCH_SEAM, "Наложение второго глаза / Смещение границы шва", 15.0, 75.0, 1.0);
+	obs_property_float_set_suffix(p_seam, " %");
+	obs_property_set_long_description(
+		p_seam,
+		"Какая доля текстуры второго глаза накладывается поверх ведущего глаза. "
+		"Сдвигает границу между глазами влево/вправо и перекрывает чёрную маску (Hidden Area Mesh) на носовом крае ведущего глаза при вращении головой.");
 
 	obs_property_t *p_feather = obs_properties_add_float_slider(
 		props, PROP_STITCH_FEATHER, "Мягкость шва между глазами (Seam Feather)", 1.0, 25.0, 0.5);
@@ -948,7 +996,9 @@ static void vr_stab_video_render(void *data, gs_effect_t *effect)
 			hmd_pose, dt,
 			s->smooth_strength,
 			s->roll_lock,
-			s->max_angle_deg);
+			s->max_angle_deg,
+			s->micro_shake_enabled,
+			s->micro_shake_threshold);
 	} else if (!s->mirror_ready) {
 		return;
 	}
@@ -997,6 +1047,11 @@ static void vr_stab_video_render(void *data, gs_effect_t *effect)
 	cb.mode_flags[1] = s->border_mode;
 	cb.mode_flags[2] = 0;
 	cb.mode_flags[3] = 0;
+
+	cb.seam_params[0] = std::clamp(s->stitch_seam_pct * 0.01f, 0.05f, 0.85f);
+	cb.seam_params[1] = 0.0f;
+	cb.seam_params[2] = 0.0f;
+	cb.seam_params[3] = 0.0f;
 
 	// Render stabilized dual-eye frame into shared D3D11 texture
 	s->renderer.render(s->left_unorm_srv.Get(), s->right_unorm_srv.Get(), cb);

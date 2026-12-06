@@ -78,6 +78,7 @@ Native C++/DirectX 11 plugin for **OBS Studio (30.x / 31.x / 32.x)** designed sp
    * **Capture Mode:** `Right Dominant + Left Peripheral (SteamVR style, right-eye aim)`
    * **Stabilization Strength (Pitch / Yaw):** `65 %`
    * **Roll Lock / Horizon Stabilizer:** `75 %`
+   * **Micro-Shake Suppression:** Optional toggle (off by default) to damp speech/jaw vibrations and small tremors; adjust **Micro-Shake Threshold** (`1.0 °` default, `0.2–3.0 °`) to tune sensitivity without slowing down deliberate head turns.
    * **Max Compensation Angle:** `8.5 °`
    * **Crop / Zoom Margin:** `6.0 %`
    * **Second Eye Extension / Seam Offset:** `18.0 %`
